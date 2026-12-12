@@ -81,6 +81,7 @@ displayLinkCallback(CVDisplayLinkRef link, const CVTimeStamp *inNow,
                     const CVTimeStamp *inOutputTime, CVOptionFlags flagsIn,
                     CVOptionFlags *flagsOut, void *displayLinkContext);
 static void applyGlassEffect(NSWindow *window);
+static void applyWindowTint(NSView *glassView);
 static void removeGlassEffect(NSWindow *window);
 static void processTitlebarArea(NSWindow *window);
 
@@ -209,6 +210,22 @@ static void processViewHierarchy(NSView *view) {
     return;
 
   NSString *className = NSStringFromClass([view class]);
+
+  // Scroll pockets: swap the hard edge (which would end up clear) for the soft
+  // blur, so the toolbar keeps a blurred backing like the bottom edge has.
+  if ([className isEqualToString:@"NSScrollPocket"]) {
+    for (NSView *subview in view.subviews) {
+      NSString *subviewClass = NSStringFromClass([subview class]);
+      if ([subviewClass isEqualToString:@"NSHardPocketView"]) {
+        subview.hidden = YES;
+      } else if ([subviewClass hasSuffix:@"PocketBlur"] ||
+                 [subviewClass hasSuffix:@"PocketMask"] ||
+                 [subviewClass hasSuffix:@"LuminanceAdjustment"]) {
+        subview.hidden = NO;
+      }
+    }
+    return;
+  }
 
   // 1. Handle VisualEffectViews and Background Views
   BOOL isVisualEffect = [view isKindOfClass:[NSVisualEffectView class]];
@@ -582,6 +599,7 @@ displayLinkCallback(CVDisplayLinkRef link, const CVTimeStamp *inNow,
             glassView.layer.masksToBounds = YES;
           }
         }
+        applyWindowTint(glassView);
       }
       END_NO_ANIMATION
     });
@@ -646,6 +664,83 @@ static void startWindowMaintenance(NSWindow *window) {
       CVDisplayLinkRelease(link);
     }
   }
+}
+
+// Holds a hex colour and an opacity, like "#000000 0.3". Shared with zestyWin.
+static NSString *const windowTintPath =
+    @"/private/var/ammonia/core/tweaks/.window-tint";
+static NSString *const windowTintNotification =
+    @"com.omeriadon.windowTint.changed";
+static NSColor *windowTintColor = nil;
+
+static void reloadWindowTint(void) {
+  windowTintColor = nil;
+  NSString *text = [NSString stringWithContentsOfFile:windowTintPath
+                                             encoding:NSUTF8StringEncoding
+                                                error:nil];
+  NSArray<NSString *> *parts = [[text
+      componentsSeparatedByCharactersInSet:NSCharacterSet
+                                               .whitespaceAndNewlineCharacterSet]
+      filteredArrayUsingPredicate:[NSPredicate
+                                      predicateWithFormat:@"length > 0"]];
+  if (parts.count < 2)
+    return;
+
+  unsigned int rgb = 0;
+  NSString *hex = [parts[0] stringByReplacingOccurrencesOfString:@"#"
+                                                      withString:@""];
+  double opacity = MIN(parts[1].doubleValue, 1.0);
+  if (![[NSScanner scannerWithString:hex] scanHexInt:&rgb] || opacity <= 0.0)
+    return;
+
+  windowTintColor = [NSColor colorWithSRGBRed:((rgb >> 16) & 0xFF) / 255.0
+                                        green:((rgb >> 8) & 0xFF) / 255.0
+                                         blue:(rgb & 0xFF) / 255.0
+                                        alpha:opacity];
+}
+
+@interface AeroFinderTintView : NSView
+@end
+
+@implementation AeroFinderTintView
+- (NSView *)hitTest:(NSPoint)point {
+  return nil;
+}
+@end
+
+// A solid colour just above the glass, under the window's content.
+static void applyWindowTint(NSView *glassView) {
+  NSView *contentView = glassView.superview;
+  AeroFinderTintView *tintView = nil;
+  for (NSView *subview in contentView.subviews) {
+    if ([subview isKindOfClass:[AeroFinderTintView class]])
+      tintView = (AeroFinderTintView *)subview;
+  }
+
+  if (windowTintColor == nil || contentView == nil) {
+    [tintView removeFromSuperview];
+    return;
+  }
+
+  if (tintView == nil) {
+    tintView = [[AeroFinderTintView alloc] initWithFrame:glassView.frame];
+    tintView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    tintView.wantsLayer = YES;
+    tintView.layer.cornerRadius = 12.0;
+    tintView.layer.masksToBounds = YES;
+  }
+  NSUInteger glassIndex = [contentView.subviews indexOfObjectIdenticalTo:glassView];
+  NSUInteger tintIndex = [contentView.subviews indexOfObjectIdenticalTo:tintView];
+  if (tintIndex != glassIndex + 1) {
+    [tintView removeFromSuperview];
+    [contentView addSubview:tintView
+                 positioned:NSWindowAbove
+                 relativeTo:glassView];
+  }
+  if (!NSEqualRects(tintView.frame, glassView.frame))
+    tintView.frame = glassView.frame;
+  tintView.layer.zPosition = -999.0;
+  tintView.layer.backgroundColor = windowTintColor.CGColor;
 }
 
 static void applyGlassEffect(NSWindow *window) {
@@ -714,6 +809,7 @@ static void applyGlassEffect(NSWindow *window) {
     }
     END_NO_ANIMATION
   }
+  applyWindowTint(glassView);
 
   startWindowMaintenance(window);
 }
@@ -1082,6 +1178,16 @@ __attribute__((constructor)) static void initAeroFinder(void) {
     // 4. ACTIVATE SWIZZLES
     // Only activate now that we know we are safely inside Finder
     ZKSwizzleGroup(AeroFinderGroup);
+
+    reloadWindowTint();
+    [NSDistributedNotificationCenter.defaultCenter
+        addObserverForName:windowTintNotification
+                    object:nil
+                     queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *notification) {
+                  reloadWindowTint();
+                  updateAllWindows();
+                }];
 
     // 5. UPDATE EXISTING WINDOWS
     dispatch_after(
